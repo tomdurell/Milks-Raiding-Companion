@@ -1,0 +1,4 @@
+# Windows needs these line endings to run the batch file, also in the zip GitHub makes.
+* text=auto
+*.bat text eol=crlf
+*.png binary

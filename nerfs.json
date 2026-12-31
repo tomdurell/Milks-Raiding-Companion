@@ -1,0 +1,43 @@
+{
+  "note": "When each raid was nerfed. Kills from before a boss's newest entry here count as outdated. 'when' is UTC. 'who' is raid names, boss names or both. To add a nerf, copy an entry and change it.",
+  "checked": "31 Dec 2026",
+  "nerfs": [
+    {
+      "name": "21 Dec",
+      "when": "2026-12-21 22:40",
+      "who": ["Sonya Darkhallow"],
+      "what": "Shadow Sphere damage -25% in her last phase. The time is when it was first reported, not from a Blizzard post.",
+      "source": "https://seramate.com/forever/news/2026/12/21/barrow-deeps-sonya-darkhallow-nerfed-ddb284c6"
+    },
+    {
+      "name": "16 Dec",
+      "when": "2026-12-17 01:45",
+      "who": ["Hyjal Summit", "The Barrow Deeps", "Onyxia's Lair"],
+      "except": ["Umbrinoth"],
+      "what": "Big health and damage cuts on every boss except Umbrinoth, such as Onyxia health -33%, The Wild King -40% and Ravus and Darlissa -40%. The time is when Blizzard posted the notes. It announced them for 16 Dec without an hour, and one EU guild's kill times that evening still looked like the old health.",
+      "source": "https://worldofwarcraft.blizzard.com/en-us/news/24315281/"
+    },
+    {
+      "name": "15 Dec",
+      "when": "2026-12-15 23:59",
+      "who": ["Hyjal Summit", "The Barrow Deeps"],
+      "except": ["Umbrinoth"],
+      "what": "Ordinary enemies' health -15%, and smaller cuts to some boss abilities.",
+      "source": "https://worldofwarcraft.blizzard.com/en-us/news/24315281/"
+    },
+    {
+      "name": "11 Dec",
+      "when": "2026-12-11 23:59",
+      "who": ["Anara Chillwind"],
+      "what": "Singularity, Starfall and Lunar Venting damage -35%.",
+      "source": "https://worldofwarcraft.blizzard.com/en-us/news/24315281/"
+    },
+    {
+      "name": "10 Dec",
+      "when": "2026-12-10 23:59",
+      "who": ["Hyjal Summit", "The Barrow Deeps"],
+      "what": "All enemies' melee damage -25%, and health -10% to -20% on several bosses.",
+      "source": "https://worldofwarcraft.blizzard.com/en-us/news/24315281/"
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+# Saved by the planner on your PC. config.json holds your Warcraft Logs key: never commit it.
+config.json
+cache/
+results.json
+sim.json
+*.tmp
+
+# Optional personal lists
+bis.json
+single_sims.json
+*.csv
+
+__pycache__/
+*.pyc

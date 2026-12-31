@@ -1,0 +1,11 @@
+## Interface: 16001
+## Title: Raiding Companion
+## Notes: Shows the upgrades each boss drops, from your own WoWSims export and your own BiS list. Type /rcomp to show or hide.
+## Version: 3.4
+## SavedVariablesPerCharacter: RaidingCompanionDB
+## OptionalDeps: RaidingCompanionWarrior, DeathWishPlanner
+
+Items.lua
+Data.lua
+Sim.lua
+RaidingCompanion.lua
