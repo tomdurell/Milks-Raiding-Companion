@@ -1,10 +1,10 @@
-"""Raiding Companion, the planner for WoW Forever.
+"""Milk's Raiding Companion, the planner for WoW Forever.
 
 A small desktop app. Reads your guild's latest Hyjal Summit, Barrow Deeps and
 Onyxia's Lair logs from Warcraft Logs and works out the boss health % at which
 to press Death Wish. Standard library only (Python 3.9+).
 """
-import base64, bisect, calendar, csv, hashlib, json, os, queue, re, sys, threading, time, traceback, webbrowser
+import base64, bisect, calendar, csv, datetime, hashlib, json, os, queue, re, sys, threading, time, traceback, webbrowser
 import urllib.error, urllib.parse, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -17,19 +17,27 @@ SITE = os.environ.get("DW_SITE", "https://forever.warcraftlogs.com")
 
 DURATION, COOLDOWN, EXECUTE = 30, 180, 20    # Death Wish seconds, cooldown seconds, boss health %
 MIN_LEFT = 15                                # don't hold Death Wish for less of the fight than this
-SAME_NIGHT = 12 * 3600 * 1000                # a raid split over two logs counts as one night
 LOOK_BACK = 60 * 86400 * 1000
-SHOWN = 5                   # logs listed for each raid
-AVERAGED = 5                # kills of a boss that go into an average
+SHOWN = 5                   # logs listed for each raid, or more if its timings need more
 HEALTHY_SPEED = 50          # a healthy kill was faster than half of all guilds' kills, and has few deaths: see healthy()
 
-DEFAULTS = {"client_id": "", "client_secret": "", "guild_url": "", "character": "",
-            "end_early": 0, "addons_dir": "",
-            "ticks": {},     # {log code: True or False}, for logs ticked or unticked by hand
-            "calc": "latest",    # time each boss from its newest kill, or "average" for its last few
-            "healthy": False,    # only use healthy kills, where a boss has any
-            "outdated": False,   # also use kills from before a boss was last nerfed
-            "view": "mine",  # list only the logs with your character in, or "guild" for all of them
+TIMING = {"calc": "latest",  # time each boss from its newest kill, or:
+                             #   "last": the average of its last few
+                             #   "since": the average of all its kills since a date
+                             #   "perfect": its kill in the log marked as the perfect one
+                             #   "pick": the average of its kills in the logs ticked in the list
+          "count": 5,        # how many, for "last"
+          "pick_count": 10,  # how many of the newest logs to tick from, for "pick"
+          "since": "",       # the date, such as 2026-12-16, for "since"
+          "healthy": False,  # only use healthy kills, where a boss has any
+          "mine": True}      # only use logs with your character in
+DEFAULTS = {"client_id": "", "client_secret": "", "guild_url": "", "character": "", "addons_dir": "",
+            "timing": TIMING,
+            "raid_timing": {},   # {raid: its own version of timing}, for raids that don't follow it
+            "perfect": {},       # {raid: log code}, the log marked as the perfect one
+            "ticks": {},     # {"log code|raid": True or False}, for "pick". Without one, a log is
+                             # ticked unless it's from before a nerf
+            "closed": ["unused"],        # the banners that are folded up
             "min_dps": 3}    # where the add-on's own setting for this, in My BiS, starts from
 
 # Only these bosses are ever shown. Bosses are matched by encounter, not by the zone written
@@ -52,18 +60,49 @@ class UserError(Exception):
 
 # ---------------------------------------------------------------- settings
 
+def patiently(do):
+    """Windows won't replace a file while anything, such as a virus scanner, is reading it. That's soon over."""
+    for _ in range(40):
+        try:
+            return do()
+        except PermissionError:
+            time.sleep(0.05)
+    return do()
+
+
 def read_json(path, default):
-    try:
+    def read():
         with open(path, encoding="utf-8") as f:
             return json.load(f)
+    try:
+        return patiently(read)
     except (FileNotFoundError, ValueError):
         return default
 
 
 def load_config():
-    cfg = dict(DEFAULTS)
-    cfg.update({k: v for k, v in read_json(CONFIG, {}).items() if k in DEFAULTS})
+    saved = read_json(CONFIG, {})
+    cfg = {**json.loads(json.dumps(DEFAULTS)), **{k: v for k, v in saved.items() if k in DEFAULTS}}
+    if "timing" not in saved:        # from before each raid could have its own options
+        cfg["timing"].update(calc="last" if saved.get("calc") == "average" else "latest",
+                             healthy=bool(saved.get("healthy")), mine=saved.get("view", "mine") == "mine")
+    cfg["timing"] = {**TIMING, **cfg["timing"]}
+    cfg["closed"] = ["unused" if x == "outdated" else x for x in cfg["closed"]]      # what that banner used to be
     return cfg
+
+
+def timing(cfg, raid):
+    """How a raid's bosses are timed: its own options if it has any, or else the ones for all raids."""
+    return {**TIMING, **(cfg["raid_timing"].get(raid) or cfg["timing"])}
+
+
+def since_ms(opts):
+    """Midnight at the start of the chosen date, on this PC's clock."""
+    return time.mktime(time.strptime(opts["since"], "%Y-%m-%d")) * 1000
+
+
+def date_text(iso):
+    return time.strftime("%d %b %Y", time.strptime(iso, "%Y-%m-%d")).lstrip("0")
 
 
 def write_json(path, obj):
@@ -71,7 +110,7 @@ def write_json(path, obj):
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(obj, f, indent=2 if path == CONFIG else None)
-    os.replace(tmp, path)
+    patiently(lambda: os.replace(tmp, path))
 
 
 def parse_guild(url):
@@ -262,10 +301,6 @@ def raid_of(fight):
     return None
 
 
-def overlap(a, b):
-    return len(a & b) >= 0.5 * min(len(a), len(b)) if a and b else False
-
-
 def read_report(wcl, log):
     return cached(f"report:{log['code']}:{log['end']}", lambda: wcl.query(
         Q_REPORT, {"code": log["code"]})["reportData"]["report"])
@@ -289,29 +324,6 @@ def kills_in(report, log, cfg):
     return kills
 
 
-def usual_logs(kills_by_log):
-    """The logs to tick unless told otherwise -> [index, ...]: the newest of each raid.
-
-    If that night was split over two logs, a second one counts when it has bosses the first lacks.
-    """
-    out = set()
-    for raid in RAIDS:
-        first, have = None, set()
-        for n, kills in enumerate(kills_by_log):           # newest first
-            kills = [k for k in kills if k["raid"] == raid and k["mine"]]
-            if not kills:
-                continue
-            newest, bosses = max(kills, key=lambda k: k["when"]), {k["boss"] for k in kills}
-            if first is None:
-                first = newest
-            elif not (bosses - have and abs(first["when"] - newest["when"]) < SAME_NIGHT
-                      and overlap(first["players"], newest["players"])):
-                continue
-            have |= bosses
-            out.add(n)
-    return out
-
-
 def same_kill(a, b):   # two people's clocks and recordings differ a little
     return a["boss"] == b["boss"] and abs(a["when"] - b["when"]) < 300000 and abs(a["length"] - b["length"]) < 3
 
@@ -329,23 +341,23 @@ def without_copies(logs):
 def find_logs(wcl, cfg, progress):
     """The guild's latest logs with kills of the three raids' bosses, newest first.
 
-    Enough for both lists in listed(): the ones with your character in, and all of them.
-    -> [{code, title, start, end, when, mine, usual: ticked by default, kills: [...]}]
+    Goes back as far as each raid's options need. -> [{code, title, start, end, when, mine, kills: [...]}]
     """
     if not cfg["guild_url"]:
         raise UserError("Add your guild page address in Settings first.")
     who = parse_guild(cfg["guild_url"])
     since = time.time() * 1000 - LOOK_BACK
-    logs, all_kills, seen, page, any_logs = [], {}, {}, 1, False
+    logs, page, any_logs = [], 1, False
     progress("Finding your guild's latest logs")
 
-    wanted = {code for code, on in cfg["ticks"].items() if on}
+    wanted = set(cfg["perfect"].values())
 
-    def finished(rep):   # enough logs, and this one is from an earlier night than the newest of every raid
-        return (wanted <= {x["code"] for x in logs} and len(seen) == len(RAIDS)
-                and all(sum(any(k["raid"] == raid and k["mine"] for k in x["kills"]) for x in without_copies(logs)) >= SHOWN
-                        for raid in RAIDS)
-                and rep["endTime"] < min(seen.values()) - SAME_NIGHT)
+    def finished(rep):         # every raid has enough logs, and the ones left are older than any it asks for
+        if not wanted <= {x["code"] for x in logs}:
+            return False
+        kept = without_copies(logs)
+        return all(sum(bool(kills_for(x, raid, timing(cfg, raid))) for x in kept) >= wanted_logs(timing(cfg, raid))
+                   and rep["endTime"] < oldest_for(timing(cfg, raid)) for raid in RAIDS)
 
     done = False
     while not done and page <= 8:
@@ -363,41 +375,53 @@ def find_logs(wcl, cfg, progress):
             log.update(when=kills[-1]["when"], mine=any(k["mine"] for k in kills), kills=[
                 {"fight": k["fight"]["id"], "size": len(k["players"]),
                  **{x: k[x] for x in ("boss", "raid", "mine", "length", "when")}} for k in kills])
-            for k in kills:
-                if k["mine"]:
-                    seen.setdefault(k["raid"], k["when"])
             logs.append(log)
-            all_kills[log["code"]] = kills
         page += 1
         done = done or not r["has_more_pages"]
     if not any_logs:
         raise UserError("No logs found for that guild in the last 60 days. Check the guild page address in Settings.")
     if not logs:
         raise UserError("Logs found, but no Hyjal Summit, Barrow Deeps or Onyxia kills.")
-    logs = without_copies(logs)
-    usual = usual_logs([all_kills[x["code"]] for x in logs])
-    for n, log in enumerate(logs):
-        log["usual"] = n in usual
-    keep = {x["code"] for view in ("mine", "guild") for x in listed(logs, {**cfg, "view": view})}
-    return [log for log in logs if log["code"] in keep]
+    return without_copies(logs)
 
 
-def listed(logs, cfg):
-    """The logs on screen, which are the only ones that can count: the newest few for each raid, of the kind chosen.
+def wanted_logs(opts):
+    """How many of a raid's logs to list. Healthy kills need some to spare."""
+    if opts["calc"] == "pick":
+        return opts["pick_count"]
+    return max(SHOWN, opts["count"] * (2 if opts["healthy"] else 1)) if opts["calc"] == "last" else SHOWN
 
-    Older ones stay listed if they were ticked or unticked by hand.
+
+def oldest_for(opts):
+    """Logs from before this (ms) aren't needed for their date."""
+    return since_ms(opts) if opts["calc"] == "since" and opts["since"] else float("inf")
+
+
+def kills_for(log, raid, opts):
+    return [k for k in log["kills"] if k["raid"] == raid and (k["mine"] or not opts["mine"])]
+
+
+def tick_key(code, raid):
+    return f"{code}|{raid}"
+
+
+def listed(logs, cfg, nerfs):
+    """What the table shows, newest first -> [{"log", "raid", "kills", "outdated", "pick", "on", "perfect"}, ...].
+
+    A log with two raids in it is there once for each. Only what's here can count. pick: its raid is timed from the
+    logs ticked in the list, and on is whether this one is.
     """
-    logs = [x for x in logs if x["mine"] or cfg["view"] == "guild"]
-    keep = set()
+    out = []
     for raid in RAIDS:
-        there = [x["code"] for x in logs if any(
-            k["raid"] == raid and (k["mine"] or cfg["view"] == "guild") for k in x["kills"])]
-        keep.update(there[:SHOWN])
-    return [x for x in logs if x["code"] in keep or x["usual"] or x["code"] in cfg["ticks"]]
-
-
-def is_ticked(log, cfg):
-    return cfg["ticks"].get(log["code"], log["usual"])
+        opts = timing(cfg, raid)
+        there = [(x, kills) for x in logs for kills in [kills_for(x, raid, opts)] if kills]
+        for n, (log, kills) in enumerate(there):
+            old, pick = all(is_outdated(k, nerfs) for k in kills), opts["calc"] == "pick"
+            perfect, when = cfg["perfect"].get(raid) == log["code"], max(k["when"] for k in kills)
+            if n < wanted_logs(opts) or perfect and not pick or oldest_for(opts) <= when < float("inf"):
+                out.append({"log": log, "raid": raid, "kills": kills, "when": when, "outdated": old, "perfect": perfect,
+                            "pick": pick, "on": pick and cfg["ticks"].get(tick_key(log["code"], raid), not old)})
+    return sorted(out, key=lambda x: -x["when"])
 
 
 def load_nerfs():
@@ -437,26 +461,46 @@ def nerf_dates(nerfs):
 
 
 def choose_kills(wcl, cfg, logs):
-    """The ticked kills each boss is timed from, newest first -> [[kill, ...], ...], one list a boss."""
+    """The kills each boss is timed from, newest first -> [[kill, ...], ...], one list a boss.
+
+    Each raid goes by its own options. A boss they leave with nothing gets its newest kill instead, and
+    "note" says why.
+    """
     by_boss, nerfs = {}, load_nerfs()
-    for log in listed(logs, cfg):
-        if is_ticked(log, cfg):
-            stats = kill_stats(log, cfg) if cfg["healthy"] else {}
-            for k in kills_in(read_report(wcl, log), log, cfg):
-                if log["mine"] and not k["mine"]:
-                    continue
-                k["healthy"] = not cfg["healthy"] or healthy(stats[k["fight"]["id"]], len(k["players"]))
-                k["outdated"] = "" if cfg["outdated"] or not is_outdated(k, nerfs) else nerfs[k["boss"]][1]
-                by_boss.setdefault(k["boss"], []).append(k)
+    for x in listed(logs, cfg, nerfs):
+        if x["pick"] and not x["on"]:
+            continue
+        log, opts = x["log"], timing(cfg, x["raid"])
+        stats = kill_stats(log, cfg) if opts["healthy"] else {}
+        for k in kills_for({"kills": kills_in(read_report(wcl, log), log, cfg)}, x["raid"], opts):
+            k["healthy"] = not opts["healthy"] or healthy(stats[k["fight"]["id"]], len(k["players"]))
+            by_hand = x["pick"] and x["outdated"]        # someone ticked it, so its age is fine
+            k["outdated"] = nerfs[k["boss"]][1] if is_outdated(k, nerfs) and not by_hand else ""
+            k["perfect"], k["note"] = x["perfect"], ""
+            by_boss.setdefault(k["boss"], []).append(k)
     chosen = []
     for kills in by_boss.values():
+        opts = timing(cfg, kills[0]["raid"])
         kills.sort(key=lambda k: -k["when"])
-        good = []
+        good, note = [], ""
         for k in kills:
             if k["healthy"] and not k["outdated"] and not any(same_kill(k, x) for x in good):      # one kill can be in two logs
                 good.append(k)
-        spare = [k for k in kills if not k["outdated"]] or kills       # so a boss never loses its timing
-        chosen.append((good or spare[:1])[:AVERAGED if cfg["calc"] == "average" else 1])
+        picked = good[:1]
+        if opts["calc"] == "last":
+            picked = good[:opts["count"]]
+        elif opts["calc"] == "pick":
+            picked = good
+        elif opts["calc"] == "since":
+            picked = [k for k in good if k["when"] >= since_ms(opts)]
+            note = f"None since {date_text(opts['since'])[:-5]}, so from the newest"
+        elif opts["calc"] == "perfect":
+            picked = [{**k, "healthy": True, "outdated": ""} for k in kills if k["perfect"]][:1]
+            note = f"{'Not in your' if cfg['perfect'].get(kills[0]['raid']) else 'No'} perfect log, so from the newest"
+        if not picked:
+            spare = [k for k in kills if not k["outdated"]] or kills       # so a boss never loses its timing
+            picked = [{**(good or spare)[0], "note": note}]
+        chosen.append(picked)
     return chosen
 
 
@@ -610,7 +654,7 @@ def covered(spans, t):
     return sum(max(0.0, min(b, t + DURATION) - max(a, t)) for a, b in spans)
 
 
-def plan(targets, end_early=0, fight=""):
+def plan(targets, fight=""):
     """When to press Death Wish in one kill. targets: every boss in the fight."""
     bosses = []
     for t in targets:
@@ -620,7 +664,7 @@ def plan(targets, end_early=0, fight=""):
     end = max(b["times"][-1] for b in bosses)
     spans = union([s for b in bosses for s in b["spans"]])
     alive = union([s for b in bosses for s in b["alive"]])
-    latest = max(0.0, end - end_early - DURATION)     # any later and the buff outlasts the boss
+    latest = max(0.0, end - DURATION)     # any later and the buff outlasts the boss
     # A boss that dies and gets back up: only plan for its last health bar.
     bar2 = max((b["times"][b["bar"]] for b in bosses if b["bar"]), default=0)
     # Score each cast: a second of execute counts double, a second of ordinary damage counts
@@ -635,7 +679,7 @@ def plan(targets, end_early=0, fight=""):
         return worth(press) + sum(max(worth(i * COOLDOWN + s) for s in range(slack + 1)) for i in range(casts))
 
     # Holding the press until the cooldown allows one more cast before it is often worth it.
-    fits = [t for t in range(COOLDOWN, int(end) + 1, COOLDOWN) if bar2 <= t <= end - end_early - MIN_LEFT]
+    fits = [t for t in range(COOLDOWN, int(end) + 1, COOLDOWN) if bar2 <= t <= end - MIN_LEFT]
     starts = [latest] + [a for a, _ in spans if bar2 <= a < latest] + fits
     score = {t: total(t) for t in starts}
     press = min(t for t in starts if score[t] >= max(score.values()) - 1)
@@ -687,7 +731,7 @@ def average(plans):
             "left_out": [p["code"] for p in plans if p not in same]}
 
 
-def build(found, cfg):
+def build(found):
     out = []
     for raid, (_, names) in RAIDS.items():
         got = found.get(raid)
@@ -696,27 +740,31 @@ def build(found, cfg):
         if len({kills[0]["code"] for kills in bosses}) > 1:       # from several logs: the order they were killed in means little
             bosses.sort(key=lambda kills: names.index(kills[0]["boss"]) if kills[0]["boss"] in names else len(names))
         for kills in bosses:
-            plans = [{"code": k["code"], "when": k["when"], **plan(k["targets"], cfg["end_early"], k["boss"])}
+            plans = [{"code": k["code"], "when": k["when"], **plan(k["targets"], k["boss"])}
                      for k in kills if k["targets"]]
             if plans:
                 k = kills[0]
                 rows.append({"boss": k["boss"], "id": k["fight"]["encounterID"], **average(plans), "healthy": k["healthy"],
-                             "outdated": k["outdated"]})
+                             "outdated": k["outdated"], "note": k["note"]})
         out.append({"raid": raid, "when": got["when"] if got else None, "rows": rows})
     return out
 
 
 # ---------------------------------------------------------------- the in-game add-on
 
-ADDON = "RaidingCompanion"
-# Its names before 3.1. The files with these names hand over what was saved under them.
-OLD = ("RaidingCompanionWarrior", "DeathWishPlanner")
+ADDON = "MilksRaidingCompanion"
+
+
+def addons_folder(path):
+    """A chosen folder, tidied up, or None if it isn't an AddOns folder."""
+    path = os.path.normpath(path.strip().strip('"'))
+    return path if os.path.basename(path).lower() == "addons" and os.path.isdir(path) else None
 
 
 def find_addons_dir(cfg):
     """WoW Forever's AddOns folder: the one in Settings, or the usual places on each drive."""
     if cfg["addons_dir"]:
-        return cfg["addons_dir"] if os.path.isdir(cfg["addons_dir"]) else None
+        return addons_folder(cfg["addons_dir"])
     tail = os.path.join("World of Warcraft", "_forever_", "Interface")
     for drive in "CDEFGHIJ":
         for base in ("Program Files (x86)", "Program Files", "Games", ""):
@@ -810,20 +858,33 @@ def addon_sim():
 
 
 def method(cfg):
-    kind = " healthy" if cfg["healthy"] else ""
-    return f"the average of the last {AVERAGED}{kind} kills" if cfg["calc"] == "average" else f"the newest{kind} kill"
+    """What the timings are based on, to follow "each from"."""
+    def text(raid=None):
+        opts = timing(cfg, raid)
+        kind = "healthy kill" if opts["healthy"] else "kill"
+        return {"latest": f"the newest {kind}", "last": f"the average of the last {opts['count']} {kind}s",
+                "since": f"the average of all {kind}s since {date_text(opts['since'] or '2026-01-01')}",
+                "perfect": "the perfect log", "pick": f"the average of the {kind}s in the logs you picked"}[opts["calc"]]
+    own = [f"{raid}: {text(raid)}" for raid in RAIDS if text(raid) != text()]
+    return text() + (f" ({'; '.join(own)})" if own else "")
 
 
-def basis_text(row, cfg):
+def basis_text(row, cfg, raid):
     """What a timing is based on, when that isn't simply the newest kill."""
     if row.get("outdated"):
         return f"From before the {row['outdated']} nerf"
+    if row.get("note"):
+        return row["note"]
     if not row.get("healthy", True):
         return "No healthy kill, so from the newest"
-    n = len(row.get("used") or [1])
-    if n > 1 or cfg["calc"] != "average":
-        return f"Average of {n} kills" if n > 1 else ""
-    return "Newest only, others too different" if row.get("left_out") else "Only 1 kill to go on"
+    calc, n = timing(cfg, raid)["calc"], len(row.get("used") or [1])
+    if n > 1:
+        return f"Average of {n} kills"
+    if calc == "pick" and not row.get("left_out"):
+        return "From the log you picked"
+    if calc in ("last", "since", "pick"):
+        return "Newest only, others too different" if row.get("left_out") else "Only 1 kill to go on"
+    return "From your perfect log" if calc == "perfect" else ""
 
 
 def addon_data(raids, cfg):
@@ -841,7 +902,7 @@ def addon_data(raids, cfg):
                 b.update(id=x["id"] % 50000,      # Warcraft Logs adds 250000 to Onyxia's game number
                          pct=x["press"]["pct"], press=call_text(x["press"]),
                          at=clock(x["press"]["t"]), length=clock(x["length"]), extra=extra_text(x["extras"]),
-                         ends=ends_text(x), basis=basis_text(x, cfg),
+                         ends=ends_text(x), basis=basis_text(x, cfg, r["raid"]),
                          date=day(x.get("when") or r["when"]))
             bosses.append(b)
         out.append({"name": r["raid"], "zone": ZONES[r["raid"]], "ready": len(killed), "bosses": bosses})
@@ -893,12 +954,8 @@ def update_addon(raids, cfg):
                 files[n] = f.read()
         os.makedirs(os.path.join(folder, ADDON), exist_ok=True)
         for n, text in files.items():
-            stem = os.path.splitext(n)[0]
-            home = stem if stem in OLD else ADDON
-            if not os.path.isdir(os.path.join(folder, home)):
-                continue                       # never had the old one, or it's been deleted since
-            path = os.path.join(folder, home, n)
-            if home == ADDON and n != "Data.lua" and keep and (installed != mine or os.path.exists(path)):
+            path = os.path.join(folder, ADDON, n)
+            if n != "Data.lua" and keep and (installed != mine or os.path.exists(path)):
                 continue                       # the same or a newer version is there; only fill in lost files
             try:
                 with open(path, encoding="utf-8") as f:
@@ -964,7 +1021,7 @@ def stamp(t):
 
 
 def process(cfg, progress, look=True):
-    """Work out the timings from the ticked logs and send them to the add-on -> (results, news).
+    """Work out the timings from the logs that count and send them to the add-on -> (results, news).
 
     look: check Warcraft Logs for newer logs first, rather than using the ones already listed.
     """
@@ -979,21 +1036,321 @@ def process(cfg, progress, look=True):
             news = f"New: {', '.join(new)}. " if old["logs"] else ""
         else:
             news = f"No new logs since {stamp(grabbed)}. "
-    if cfg["healthy"]:                   # deaths and speed decide which kills count, so they're needed first
-        for log in listed(logs, cfg):
-            if is_ticked(log, cfg):
-                progress(f"Reading deaths and speed: {log['title']}")
-                try:
-                    fetch_stats(wcl, log)
-                except UserError:        # its kills count as healthy; work() tries again and reports it
-                    pass
-    results = {"raids": build(collect(wcl, cfg, logs, progress), cfg), "logs": logs, "grabbed": grabbed}
+    for x in listed(logs, cfg, load_nerfs()):       # deaths and speed decide which kills are healthy, so they're needed first
+        if timing(cfg, x["raid"])["healthy"] and (x["on"] or not x["pick"]):
+            progress(f"Reading deaths and speed: {x['log']['title']}")
+            try:
+                fetch_stats(wcl, x["log"])
+            except UserError:            # its kills count as healthy; work() tries again and reports it
+                pass
+    results = {"raids": build(collect(wcl, cfg, logs, progress)), "logs": logs, "grabbed": grabbed}
     write_json(RESULTS, results)
     sent = update_addon(results["raids"], cfg)
     return results, news + (sent or "The add-on is up to date.")
 
 
 BG, PANEL, LINE, TEXT, DIM, RED = "#16181c", "#1e2126", "#32363e", "#eceae6", "#a3a7af", "#b93c29"
+GOLD = "#f2c14e"
+VERDICTS = {"Perfect": GOLD, "Clean": "#7ccf7c", "Nearly clean": TEXT, "Messy": "#f0917f"}
+
+
+def parse_colour(x):
+    """Warcraft Logs' own colour for a percentile."""
+    for least, colour in ((100, "#e5cc80"), (99, "#e268a8"), (95, "#ff8000"), (75, "#a335ee"), (50, "#0070ff"),
+                          (25, "#1eff00")):
+        if x >= least:
+            return colour
+    return "#8c8c8c"            # their grey, a little lighter to read on this background
+
+
+class Table:
+    """The list of logs: raid banners that fold, logs inside them, and bosses inside those.
+
+    Drawn by hand, because ttk's own table can't colour one cell or run a banner across every column.
+    A row is {id, kind: "banner", "log" or "boss", open, text: [(words, colour), ...], cells: {column: (words, colour)}},
+    with tick (True or False) on a log, and tips on a banner, the lines that show when the mouse is on its
+    filter symbol. A banner without tips has no symbol.
+    """
+    INDENT = {"banner": 12, "log": 30, "boss": 78}
+
+    def __init__(self, parent, px, face, cols, on_fold, on_tick, on_open, on_menu, on_filter):
+        import tkinter as tk
+        from tkinter import font, ttk
+        self.px, self.cols, self.rows, self.top, self.at, self.hover = px, cols, [], 0, None, None
+        self.on_fold, self.on_tick, self.on_open, self.on_menu = on_fold, on_tick, on_open, on_menu
+        self.on_filter, self.filters, self.tip = on_filter, {}, None       # where each symbol is, and whose tips are showing
+        self.fonts = {"plain": font.Font(parent, family=face, size=11), "bold": font.Font(parent, family=face, size=11, weight="bold"),
+                      "head": font.Font(parent, family=face, size=10)}
+        self.high = max(px(30), self.fonts["plain"].metrics("linespace") + px(8))
+        self.head = tk.Canvas(parent, bg=BG, height=self.high, highlightthickness=0)
+        self.head.pack(fill="x")
+        self.canvas = tk.Canvas(parent, bg=PANEL, highlightthickness=1, highlightbackground=LINE, highlightcolor="#4a505b",
+                                takefocus=True)
+        self.bar = ttk.Scrollbar(parent, command=self.scroll)
+        self.bar.pack(side="right", fill="y")
+        self.canvas.pack(side="left", fill="both", expand=True)
+        c = self.canvas
+        c.bind("<Configure>", lambda e: self.draw())
+        c.bind("<Button-1>", self.click)
+        c.bind("<Button-3>", self.menu)
+        c.bind("<Motion>", lambda e: self.point(self.row_at(e.y), e.x))
+        c.bind("<Leave>", lambda e: self.point(None))
+        c.bind("<MouseWheel>", lambda e: self.move(-e.delta / 120 * 3 * self.high))
+        c.bind("<Button-4>", lambda e: self.move(-3 * self.high))
+        c.bind("<Button-5>", lambda e: self.move(3 * self.high))
+        for key, step in (("<Up>", -1), ("<Down>", 1), ("<Prior>", -10), ("<Next>", 10)):
+            c.bind(key, lambda e, step=step: self.step(step))
+        c.bind("<Return>", lambda e: self.current() and on_fold(self.current()))
+        c.bind("<space>", lambda e: self.current() and "tick" in self.current() and on_tick(self.current()))
+
+    def show(self, rows):
+        self.rows = rows
+        if self.at not in [r["id"] for r in rows]:
+            self.at = None
+        self.draw()
+
+    def current(self):
+        return next((r for r in self.rows if r["id"] == self.at), None)
+
+    def row_at(self, y):
+        n = int((y + self.top) // self.high)
+        return self.rows[n] if 0 <= n < len(self.rows) else None
+
+    def on_symbol(self, row, x):
+        left, right = self.filters.get(row["id"], (0, -1)) if row else (0, -1)
+        return left <= x <= right
+
+    def point(self, row, x=-1):
+        name = row and row["id"]
+        tip = name if self.on_symbol(row, x) else None
+        self.canvas.configure(cursor="hand2" if row and row["kind"] != "boss" else "")
+        if (name, tip) != (self.hover, self.tip):
+            self.hover, self.tip = name, tip
+            self.draw()
+
+    def step(self, by):
+        names = [r["id"] for r in self.rows]
+        if not names:
+            return
+        n = names.index(self.at) + by if self.at in names else 0
+        n = min(max(n, 0), len(names) - 1)
+        self.at = names[n]
+        y = n * self.high
+        self.top = min(max(self.top, y + self.high - self.canvas.winfo_height()), y)
+        self.draw()
+
+    def move(self, by):
+        self.top += by
+        self.draw()
+
+    def scroll(self, how, amount, unit=None):
+        if how == "moveto":
+            self.top = float(amount) * len(self.rows) * self.high
+            self.draw()
+        else:
+            self.move(int(amount) * (self.high if unit == "units" else self.canvas.winfo_height() - self.high))
+
+    def places(self):
+        """Where each column starts, from the right-hand side. The first one gets the rest."""
+        x, out = self.canvas.winfo_width(), {}
+        for key, _, width in reversed(self.cols):
+            x -= self.px(width)
+            out[key] = x
+        return out
+
+    def fit(self, words, font, room):
+        if font.measure(words) <= room:
+            return words
+        while words and font.measure(words + "\u2026") > room:
+            words = words[:-1]
+        return words.rstrip() + "\u2026" if words else ""
+
+    def tick_at(self):
+        """The left and right edges of a log's tick box, with a little room around it."""
+        x = self.px(self.INDENT["log"] + 20)
+        return x - self.px(5), x + self.px(23)
+
+    def draw(self):
+        c, px, high, places = self.canvas, self.px, self.high, self.places()
+        wide, tall, whole = c.winfo_width(), c.winfo_height(), len(self.rows) * high
+        self.top = int(min(max(self.top, 0), max(whole - tall, 0)))
+        self.bar.set(self.top / whole if whole else 0, min((self.top + tall) / whole, 1) if whole else 1)
+        self.head.delete("all")
+        for key, name, _ in self.cols:
+            self.head.create_text(places[key], high // 2, text=name, anchor="w", fill=DIM, font=self.fonts["head"])
+        self.head.create_text(px(12), high // 2, text="Log", anchor="w", fill=DIM, font=self.fonts["head"])
+        c.delete("all")
+        self.filters, tip = {}, None
+        first = self.top // high
+        for n in range(first, min(first + tall // high + 2, len(self.rows))):
+            row, y = self.rows[n], n * high - self.top
+            mid, banner = y + high // 2, row["kind"] == "banner"
+            back = ("#343943" if row["id"] == self.at else "#3a414d" if banner and row["id"] == self.hover else "#2d333d" if banner
+                    else "#262a31" if row["id"] == self.hover else None)
+            if back:
+                c.create_rectangle(0, y + (1 if banner else 0), wide, y + high - (1 if banner else 0), fill=back, width=0)
+            x = px(self.INDENT[row["kind"]])
+            if row["kind"] != "boss":                   # the arrow
+                a, m = px(4), x + px(5)
+                points = ((m - a, mid - a // 2), (m + a, mid - a // 2), (m, mid + a)) if row["open"] else (
+                    (m - a // 2, mid - a), (m - a // 2, mid + a), (m + a, mid))
+                c.create_polygon(*[v for point in points for v in point], fill=TEXT if banner else DIM)
+                x += px(20)
+            if "tick" in row:
+                size = px(18)
+                c.create_rectangle(x, mid - size // 2, x + size, mid + size // 2, outline=RED if row["tick"] else DIM,
+                                   fill=RED if row["tick"] else PANEL)
+                if row["tick"]:
+                    at = [(.22, .52), (.42, .72), (.78, .3)]
+                    c.create_line(*[v for a, b in at for v in (x + a * size, mid - size // 2 + b * size)], fill=TEXT, width=max(2, px(2)))
+                x += size + px(10)
+            font = self.fonts["bold" if banner else "plain"]
+            end = places[self.cols[0][0]] - px(12)
+            if banner:
+                end = wide - px(12)
+            for words, colour in row["text"]:
+                words = self.fit(words, font, end - x)
+                c.create_text(x, mid, text=words, anchor="w", fill=colour, font=font)
+                x += font.measure(words)
+            if row.get("tips"):                         # the filter symbol, a funnel
+                a, left = px(6), x + px(12)
+                m = left + a
+                self.filters[row["id"]] = (left - px(6), left + 2 * a + px(6))
+                points = ((m - a, mid - a), (m + a, mid - a), (m + a // 3, mid), (m + a // 3, mid + a), (m - a // 3, mid + a // 2),
+                          (m - a // 3, mid))
+                if row["id"] == self.tip:
+                    c.create_rectangle(left - px(6), y + px(3), left + 2 * a + px(6), y + high - px(3), fill="#4a505b", width=0)
+                c.create_polygon(*[v for point in points for v in point], fill=TEXT if row["id"] == self.tip else DIM)
+                if row["id"] == self.tip:
+                    tip = (row["tips"], left - px(6), y)
+            for key, (words, colour) in row.get("cells", {}).items():
+                c.create_text(places[key], mid, text=words, anchor="w", fill=colour,
+                              font=self.fonts["bold" if key in ("you", "raid") else "plain"])
+        if tip:                                         # last, so it's on top
+            lines, left, y = tip
+            line, edge = self.fonts["head"].metrics("linespace") + px(4), px(10)
+            size = len(lines) * line + 2 * edge
+            y = y + high if y + high + size <= tall else max(y - size, 0)
+            c.create_rectangle(left, y, left + max(map(self.fonts["head"].measure, lines)) + 2 * edge, y + size, fill="#14161a",
+                               outline="#4a505b")
+            for n, words in enumerate(lines):
+                c.create_text(left + edge, y + edge + n * line, text=words, anchor="nw", fill=DIM if n == len(lines) - 1 else TEXT,
+                              font=self.fonts["head"])
+
+    def click(self, e):
+        self.canvas.focus_set()
+        row = self.row_at(e.y)
+        if not row:
+            return
+        self.at = row["id"]
+        left, right = self.tick_at()
+        if self.on_symbol(row, e.x):
+            self.on_filter(row)
+        elif row["kind"] != "banner" and e.x >= self.places()["open"]:
+            self.on_open(row)
+        elif "tick" in row and left <= e.x <= right:
+            self.on_tick(row)
+        elif row["kind"] != "boss":
+            self.on_fold(row)
+        self.draw()
+
+    def menu(self, e):
+        row = self.row_at(e.y)
+        if row and row["kind"] != "banner":
+            self.at = row["id"]
+            self.draw()
+            self.on_menu(row, e.x_root, e.y_root)
+
+
+def pick_date(under, chosen, on_pick, px, face):
+    """A small calendar under a button. chosen and what on_pick gets are dates like '2026-12-16'.
+
+    Goes from as far back as logs are looked for until today.
+    """
+    import tkinter as tk
+    day_one = datetime.date.fromisoformat
+    today, one = datetime.date.today(), datetime.timedelta(days=1)
+    first = today - datetime.timedelta(milliseconds=LOOK_BACK)
+    win = under.winfo_toplevel()
+    pop = tk.Toplevel(win, bg="#4a505b")
+    pop.withdraw()
+    pop.overrideredirect(True)
+    pop.transient(win)
+    box = tk.Frame(pop, bg=PANEL, padx=px(8), pady=px(8))
+    box.pack(padx=1, pady=1)
+    at = min(max(day_one(chosen), first), today)          # the day the keyboard is on
+
+    def close(_=None):
+        pop.grab_release()
+        pop.destroy()
+        win.grab_set()
+        under.focus_set()
+
+    def pick(d):
+        close()
+        on_pick(d.isoformat())
+
+    def go(d):
+        nonlocal at
+        at = min(max(d, first), today)
+        draw()
+
+    def month(by):
+        n = at.year * 12 + at.month - 1 + by
+        y, m = n // 12, n % 12 + 1
+        go(datetime.date(y, m, min(at.day, calendar.monthrange(y, m)[1])))
+
+    def cell(text, row, column, command=None, back=PANEL, fore=TEXT, **more):
+        w = tk.Label(box, text=text, bg=back, fg=fore, font=(face, 10), width=3, pady=px(4))
+        w.grid(row=row, column=column, padx=1, pady=1, sticky="nsew", **more)
+        if command:
+            w.configure(cursor="hand2")
+            w.bind("<Button-1>", lambda e: command())
+            w.bind("<Enter>", lambda e: back == PANEL and w.configure(bg="#3a414d"))
+            w.bind("<Leave>", lambda e: w.configure(bg=back))
+
+    def draw():
+        for w in box.winfo_children():
+            w.destroy()
+        start = at.replace(day=1)
+        back, on = start > first, (at.year, at.month) < (today.year, today.month)
+        cell("\u2039", 0, 0, (lambda: month(-1)) if back else None, fore=TEXT if back else "#555b66")
+        cell(f"{calendar.month_name[at.month]} {at.year}", 0, 1, columnspan=5)
+        cell("\u203a", 0, 6, (lambda: month(1)) if on else None, fore=TEXT if on else "#555b66")
+        for n, name in enumerate(("Mo", "Tu", "We", "Th", "Fr", "Sa", "Su")):
+            cell(name, 1, n, fore=DIM)
+        d = start - one * start.weekday()
+        for n in range(42):                     # always six weeks, so it doesn't change size
+            if d.month != at.month:
+                cell("", 2 + n // 7, n % 7)
+            elif first <= d <= today:
+                cell(d.day, 2 + n // 7, n % 7, lambda d=d: pick(d),
+                     back=RED if d.isoformat() == chosen else "#343943" if d == at else PANEL)
+            else:
+                cell(d.day, 2 + n // 7, n % 7, fore="#555b66")
+            d += one
+    draw()
+    for key, step in (("<Left>", -1), ("<Right>", 1), ("<Up>", -7), ("<Down>", 7)):
+        pop.bind(key, lambda e, step=step: go(at + one * step))
+    pop.bind("<Prior>", lambda e: month(-1))
+    pop.bind("<Next>", lambda e: month(1))
+    pop.bind("<Return>", lambda e: pick(at))
+    pop.bind("<Escape>", close)
+
+    def outside(e):
+        if not (pop.winfo_rootx() <= e.x_root < pop.winfo_rootx() + pop.winfo_width()
+                and pop.winfo_rooty() <= e.y_root < pop.winfo_rooty() + pop.winfo_height()):
+            close()
+    pop.bind("<Button-1>", outside, add="+")
+    pop.update_idletasks()
+    x, y, tall = under.winfo_rootx(), under.winfo_rooty() + under.winfo_height() + px(2), pop.winfo_reqheight()
+    if y + tall > pop.winfo_screenheight() - px(40):          # no room below, so above
+        y = under.winfo_rooty() - tall - px(2)
+    pop.geometry(f"+{x}+{y}")
+    pop.deiconify()
+    pop.lift()
+    pop.grab_set()
+    pop.focus_force()
 
 
 def main():
@@ -1007,7 +1364,7 @@ def main():
             pass
 
     root = tk.Tk()
-    root.title("Raiding Companion planner")
+    root.title("Milk's Raiding Companion planner")
     scale = root.winfo_fpixels("1i") / 96
     px = lambda n: int(n * scale)
     root.geometry(f"{px(1260)}x{px(640)}")
@@ -1028,17 +1385,25 @@ def main():
         style.configure(name, indicatorbackground="#272b32", indicatorforeground=TEXT, padding=px(2))
         style.map(name, background=[("active", BG)], indicatorbackground=[("selected", RED)])
     style.configure("TEntry", fieldbackground="#272b32", insertcolor=TEXT, padding=px(5))
-    style.configure("Treeview", background=PANEL, fieldbackground=PANEL, rowheight=px(30), borderwidth=0,
-                    font=(face, 11))
-    style.map("Treeview", background=[("selected", "#343943")], foreground=[("selected", TEXT)])
-    style.configure("Treeview.Heading", background=BG, foreground=DIM, relief="flat", padding=px(6))
-    style.map("Treeview.Heading", background=[("active", BG)])
+    style.configure("TMenubutton", background="#272b32", padding=(px(10), px(5)), arrowcolor=DIM)
+    style.map("TMenubutton", background=[("disabled", PANEL), ("active", "#343943")], foreground=[("disabled", "#777")])
+    style.configure("TNotebook", background=BG, borderwidth=0)
+    style.configure("TNotebook.Tab", background="#272b32", foreground=DIM, padding=(px(12), px(6)))
+    style.map("TNotebook.Tab", background=[("selected", "#3a414d")], foreground=[("selected", TEXT)],
+              padding=[("selected", (px(12), px(6)))], expand=[("selected", (0, 0, 0, 0))])
+    style.configure("Big.TNotebook", background=BG, borderwidth=0)
+    style.configure("Big.TNotebook.Tab", font=(face, 11, "bold"), padding=(px(18), px(8)))
+    style.map("Big.TNotebook.Tab", background=[("selected", "#3a414d")], foreground=[("selected", TEXT)],
+              padding=[("selected", (px(18), px(8)))])
+    style.map("TEntry", foreground=[("disabled", "#777")], fieldbackground=[("disabled", PANEL)])
+    for name in ("TRadiobutton", "TCheckbutton"):
+        style.map(name, foreground=[("disabled", "#777")])
     style.configure("Vertical.TScrollbar", background="#343943", troughcolor=BG, arrowcolor=DIM)
     style.map("Vertical.TScrollbar", background=[("disabled", BG)], arrowcolor=[("disabled", BG)])
 
     top = ttk.Frame(root, padding=(px(18), px(14), px(18), px(8)))
     top.pack(fill="x")
-    ttk.Label(top, text="Raiding Companion planner", style="Title.TLabel").pack(side="left")
+    ttk.Label(top, text="Milk's Raiding Companion planner", style="Title.TLabel").pack(side="left")
     update_btn = ttk.Button(top, text="Get latest logs", style="Go.TButton")
     update_btn.pack(side="right")
     settings_btn = ttk.Button(top, text="Settings")
@@ -1053,113 +1418,128 @@ def main():
 
     intro = ttk.Label(root, style="Dim.TLabel", padding=(px(18), 0, px(18), px(8)))
     intro.pack(fill="x")
-    views = ttk.Frame(root, padding=(px(18), 0, px(18), px(8)))
-    views.pack(fill="x")
-    view_btns = {}
-    for view, text in (("mine", "Logs with me in"), ("guild", "All guild logs")):
-        view_btns[view] = ttk.Button(views, text=text, command=lambda v=view: choose_view(v))
-        view_btns[view].pack(side="left", padx=(0, px(6)))
-    covered_by = tk.StringVar()                  # which bosses the add-on has timings for
-    ttk.Label(root, textvariable=covered_by, padding=(px(18), px(10), px(18), 0)).pack(side="bottom", fill="x")
+    filters = ttk.Frame(root, padding=(px(18), 0, px(18), px(4)))
+    filters.pack(fill="x")
+    picks = {}
+    ANY = "Any"
+
+    def menu(parent, *items):
+        m = tk.Menu(parent, tearoff=False, bg="#272b32", fg=TEXT, activebackground="#3a414d", activeforeground=TEXT,
+                    selectcolor=TEXT, bd=0)
+        for label, command in items:
+            m.add_command(label=label, command=command)
+        return m
+    picks["how"] = tk.StringVar(root, ANY)
+    ttk.Label(filters, text="How it went", style="Dim.TLabel").pack(side="left", padx=(0, px(6)))
+    how_btn = ttk.Menubutton(filters, textvariable=picks["how"], width=12)
+    how_menu = menu(how_btn)
+    for choice in [ANY, *VERDICTS]:
+        how_menu.add_radiobutton(label=choice, value=choice, variable=picks["how"], command=lambda: draw(load_results()))
+    how_btn.configure(menu=how_menu)
+    how_btn.pack(side="left", padx=(0, px(16)))
+    clear_btn = ttk.Button(filters, text="Clear filter", command=lambda: ([v.set(ANY) for v in picks.values()], draw(load_results())))
     body = ttk.Frame(root, padding=(px(18), 0))
     body.pack(fill="both", expand=True)
-    cols = [("you", "Your parse", 90), ("raid", "Raid average", 105), ("deaths", "Deaths", 70), ("wipes", "Wipes", 65),
-            ("length", "Kill time", 80), ("speed", "Speed", 65), ("how", "How it went", 125),
-            ("used", "In the add-on", 140), ("open", "", 80)]
-    tree = ttk.Treeview(body, columns=[c[0] for c in cols], selectmode="browse")
-    tree.heading("#0", text="Log", anchor="w")
-    tree.column("#0", width=px(380), minwidth=px(220))
-    for key, name, width in cols:
-        tree.heading(key, text=name, anchor="w")
-        tree.column(key, width=px(width), minwidth=px(50), stretch=False)
-    bar = ttk.Scrollbar(body, command=tree.yview)
-    tree.configure(yscrollcommand=bar.set)
-    bar.pack(side="right", fill="y")
-    tree.pack(side="left", fill="both", expand=True)
-    tree.tag_configure("off", foreground=DIM)
-    tree.tag_configure("old", foreground="#7fa8d9")
-    for how, colour in (("Perfect", "#f2c14e"), ("Clean", "#7ccf7c"), ("Messy", "#f0917f")):
-        tree.tag_configure(how, foreground=colour)
+    table = Table(body, px, face, [
+        ("you", "Your parse", 95), ("raid", "Raid average", 110), ("deaths", "Deaths", 70), ("wipes", "Wipes", 65),
+        ("length", "Kill time", 80), ("speed", "Speed", 65), ("how", "How it went", 125), ("open", "", 85)],
+        on_fold=lambda row: fold(row), on_tick=lambda row: toggle(row),
+        on_open=lambda row: webbrowser.open(f"{SITE}/reports/{row['page']}"), on_menu=lambda *a: log_menu(*a),
+        on_filter=lambda row: settings(row["id"]))
+    unfolded = set()                             # the logs showing their bosses
 
-    def box(ticked):
-        """A tick box picture, since the table has none of its own."""
-        n = px(18)
-        img = tk.PhotoImage(master=root, width=n + px(8), height=n)      # the extra width is a gap before the title
-        img.put(RED if ticked else DIM, to=(0, 0, n, n))
-        if not ticked:
-            edge = max(1, px(1.5))
-            img.put(PANEL, to=(edge, edge, n - edge, n - edge))
-        else:
-            thick = max(2, px(2.5))
-            for i in range(n):                   # down to the right, then up
-                x, y = i, (i + 0.28 * n if i < 0.42 * n else 1.12 * n - i)
-                if 0.2 * n <= x <= 0.8 * n:
-                    img.put(TEXT, to=(x, int(y), x + 1, int(y) + thick))
-        return img
-    boxes = {True: box(True), False: box(False)}
+    def tips(raid, cfg):
+        """What the filter symbol next to a raid shows: its timing options, and whether they're its own."""
+        opts, own = timing(cfg, raid), cfg["raid_timing"].get(raid)
+        words = {"latest": "Latest kill", "last": f"Average of the last {opts['count']} raids", "perfect": "Perfect log",
+                 "pick": f"Your pick of the last {opts['pick_count']} raids",
+                 "since": f"Average of every raid since {date_text(opts['since'])}" if opts["since"] else ""}[opts["calc"]]
+        lost = opts["calc"] == "perfect" and not cfg["perfect"].get(raid)
+        return [words] + ["None marked yet, so the latest kill is used"] * lost + [
+            "Only healthy kills"] * (opts["healthy"] and opts["calc"] != "perfect") + [
+            "Only logs with you in" if opts["mine"] else "The whole guild's logs",
+            f"Set for {raid} only" if own else "Global: the same as All raids", "Click to change them in Settings"]
 
     def draw(results):
-        cfg, chosen = load_config(), tree.selection()
-        unfolded = {i for i in tree.get_children() if tree.item(i, "open")}
-        tree.delete(*tree.get_children())
-        for view, b in view_btns.items():
-            b.configure(style="Go.TButton" if view == cfg["view"] else "TButton",
-                        state="normal" if cfg["character"] else "disabled")
+        cfg = load_config()
         try:
             nerfs = load_nerfs()
         except UserError:                # shown when the timings are next worked out
             nerfs = {}
-        intro.configure(text=f"Tick the logs your timings should come from. Each boss uses {method(cfg)}, which you can "
-                             "change in Settings. Click a log to see how each boss went. "
-                             + ("Blue logs are from before a nerf" + (". They count too." if cfg["outdated"] else
-                                " and are only used for a boss with nothing newer.") if nerfs else ""))
-        used = {(code, row["boss"]): row for r in results["raids"] for row in r["rows"]
+        there = listed(results["logs"], cfg, nerfs)
+        intro.configure(text="Logs listed under a raid are included in the calculation"
+                             + (", unless you untick them" if any(timing(cfg, raid)["calc"] == "pick" for raid in RAIDS) else "")
+                             + ". A boss in grey isn't timed from that log. Right-click a log to mark it as your perfect log.")
+        filtering = any(v.get() != ANY for v in picks.values())
+        if filtering:
+            clear_btn.pack(side="left")
+        else:
+            clear_btn.pack_forget()
+        used = {(code, row["boss"]) for r in results["raids"] for row in r["rows"]
                 for code in row.get("used") or [row.get("code")]}
-        show = lambda x: "-" if x is None else f"{x:.0f}"
+
+        def in_use(x):
+            return any((x["log"]["code"], k["boss"]) in used for k in x["kills"])
 
         def mean(values):
             values = [v for v in values if v is not None]
             return sum(values) / len(values) if values else None
 
-        left_out = {(code, row["boss"]) for r in results["raids"] for row in r["rows"] for code in row.get("left_out", [])}
-
-        def added(key, on, x, size, old):
-            row = used.get(key)
-            if old and not cfg["outdated"]:
-                return "Yes, outdated" if row else "Outdated"
-            if key in left_out:          # see average()
-                return "Too different"
-            if not row:
-                return "Not healthy" if on and cfg["healthy"] and not healthy(x, size) else ""
-            return f"Yes, ends at {row['ends_pct']:.0f}%" if ends_text(row) else "Yes"
-
         def total(values):
             return None if None in values else sum(values)
-        for log in listed(results["logs"], cfg):
-            on, stats, kills = is_ticked(log, cfg), kill_stats(log, cfg), log["kills"]
-            n = sum((log["code"], k["boss"]) in used for k in kills)
-            old = all(is_outdated(k, nerfs) for k in kills)
-            hows = [verdict(stats[k["fight"]], k["size"]) for k in kills]
-            raids = ", ".join(f"{raid} {len({k['boss'] for k in kills if k['raid'] == raid})}"
-                              for raid in RAIDS if any(k["raid"] == raid for k in kills))
-            tree.insert("", "end", iid=log["code"], image=boxes[on], open=log["code"] in unfolded, tags=("old",) if old else () if on else ("off",),
-                        text=f"{time.strftime('%a', time.localtime(log['when'] / 1000))} "
-                             f"{day(log['when'])[:-5]}:  {raids}  ({log['title']})",
-                        values=(*(show(sum_up([x[key] for x in stats.values()])) for key, sum_up in (
-                                    ("you", mean), ("raid", mean), ("deaths", total), ("wipes", total))),
-                                "", show(mean([x["speed"] for x in stats.values()])),
-                                f"{sum(h in ('Perfect', 'Clean') for h in hows)} of {len(kills)} clean" if all(hows) else "",
-                                "Outdated" if old and not (on and n) else "Not ticked" if not on else f"{n} boss{'' if n == 1 else 'es'}" if n else "Not used",
-                                "Open log"))
-            for k, how in zip(kills, hows):
-                x = stats[k["fight"]]
-                tree.insert(log["code"], "end", iid=f"{log['code']}#fight={k['fight']}", text=k["boss"], values=(
-                    show(x["you"]) if k["mine"] else "Not there", show(x["raid"]), show(x["deaths"]), show(x["wipes"]),
-                    clock(k["length"]), show(x["speed"]), how, added((log["code"], k["boss"]), on, x, k["size"], is_outdated(k, nerfs)), "Open"),
-                    tags=("old",) if is_outdated(k, nerfs) else (how,) if how else ())
-        tree.selection_set([c for c in chosen if tree.exists(c)])
-        parts = [f"{r['raid']} {len(r['rows'])} of {len(RAIDS[r['raid']][1])}" for r in results["raids"]]
-        covered_by.set("Bosses with timings in the add-on:  " + ",  ".join(parts) if parts else "")
+
+        def plain(x):
+            return ("-", DIM) if x is None else (f"{x:.0f}", TEXT)
+
+        def parse(x):                    # rounded down, like Warcraft Logs, so the number and the colour agree
+            return ("-", DIM) if x is None else (str(int(x)), parse_colour(int(x)))
+
+        def log_rows(x):
+            log, kills, stats = x["log"], x["kills"], kill_stats(x["log"], cfg)
+            hows = {k["fight"]: verdict(stats[k["fight"]], k["size"]) for k in kills}
+            seen = [k for k in kills if picks["how"].get() in (ANY, hows[k["fight"]])]
+            if not seen:
+                return []
+            key, counts = tick_key(log["code"], x["raid"]), x["on"] if x["pick"] else in_use(x)
+            st, main = [stats[k["fight"]] for k in kills], TEXT if counts else DIM
+            words = [(f"{time.strftime('%a', time.localtime(x['when'] / 1000))} {day(x['when'])[:-5]}   ", main)]
+            if not x["pick"] and not counts:
+                words.append((f"{x['raid']}   ", main))
+            if x["outdated"]:
+                words.append(("Before the nerf   ", main))
+            if x["perfect"]:
+                words.append(("\u2605 Perfect log   ", GOLD))
+            words.append((log["title"], DIM))
+            clean = sum(h in ("Perfect", "Clean") for h in hows.values())
+            out = [{"id": key, "kind": "log", "open": key in unfolded, "text": words, "page": log["code"], "x": x,
+                    **({"tick": x["on"]} if x["pick"] else {}),
+                    "cells": {"you": parse(mean([s["you"] for s in st])), "raid": parse(mean([s["raid"] for s in st])),
+                              "deaths": plain(total([s["deaths"] for s in st])), "wipes": plain(total([s["wipes"] for s in st])),
+                              "speed": plain(mean([s["speed"] for s in st])),
+                              "how": (f"{clean} of {len(kills)} clean" if all(hows.values()) else "", TEXT),
+                              "open": ("Open log", DIM)}}]
+            for k in seen if key in unfolded else []:
+                s, how, main = stats[k["fight"]], hows[k["fight"]], TEXT if counts and (log["code"], k["boss"]) in used else DIM
+                out.append({"id": f"{key}#{k['fight']}", "kind": "boss", "text": [(k["boss"], main)], "x": x,
+                            "page": f"{log['code']}#fight={k['fight']}",
+                            "cells": {"you": parse(s["you"]) if k["mine"] else ("Not there", DIM), "raid": parse(s["raid"]),
+                                      "deaths": plain(s["deaths"]), "wipes": plain(s["wipes"]), "length": (clock(k["length"]), TEXT),
+                                      "speed": plain(s["speed"]), "how": (how, VERDICTS.get(how, TEXT)),
+                                      "open": ("Open", DIM)}})
+            return out
+
+        rows = []
+        for name in [*RAIDS, "unused"]:              # a raid lists what its timings use, or what there is to pick from
+            mine = [x for x in there if name == (x["raid"] if x["pick"] or in_use(x) else "unused")]
+            groups = [g for g in map(log_rows, mine) if g]
+            if name == "unused" and not mine:
+                continue
+            rows.append({"id": name, "kind": "banner", "open": name not in cfg["closed"],
+                         "text": [("Logs not included" if name == "unused" else name, TEXT)],
+                         "tips": tips(name, cfg) if name in RAIDS else None})
+            if name not in cfg["closed"]:
+                rows += [row for g in groups for row in g]
+        table.show(rows)
 
     inbox = queue.Queue()
     busy = again = False                         # again: a tick changed while the last change was being sent
@@ -1170,7 +1550,7 @@ def main():
             results, news = process(cfg, say, look)
             inbox.put(("sent", results))
             wcl, trouble = WCL(cfg), ""          # the timings are safe by now, so parses can fail quietly
-            for log in listed(results["logs"], cfg):
+            for log in {x["log"]["code"]: x["log"] for x in listed(results["logs"], cfg, load_nerfs())}.values():
                 say(f"Reading parses: {log['title']}")
                 try:
                     fetch_stats(wcl, log)
@@ -1195,41 +1575,46 @@ def main():
         threading.Thread(target=work, args=(look,), daemon=True).start()
 
     def update():
-        logs, cfg = load_results()["logs"], load_config()
-        if logs:                                 # forget ticks that match the default, or whose log is gone
-            usual = {x["code"]: x["usual"] for x in logs}
-            cfg["ticks"] = {c: on for c, on in cfg["ticks"].items() if c in usual and on != usual[c]}
-            write_json(CONFIG, cfg)
         run(True)
 
-    def toggle(code):
-        log = next(x for x in load_results()["logs"] if x["code"] == code)
-        cfg = load_config()
-        cfg["ticks"] = {**cfg["ticks"], code: not is_ticked(log, cfg)}
+    def fold(row):
+        if row["kind"] == "banner":
+            cfg = load_config()
+            cfg["closed"] = [x for x in cfg["closed"] if x != row["id"]] + ([row["id"]] if row["open"] else [])
+            write_json(CONFIG, cfg)
+        elif row["kind"] == "log":
+            unfolded.symmetric_difference_update({row["id"]})
+        draw(load_results())
+
+    def toggle(row):
+        cfg, x = load_config(), row["x"]
+        cfg["ticks"][tick_key(x["log"]["code"], x["raid"])] = not x["on"]
         write_json(CONFIG, cfg)
         draw(load_results())
         run(False)
 
-    def choose_view(view):
-        cfg = load_config()
-        if view != cfg["view"]:
-            write_json(CONFIG, {**cfg, "view": view})
-            draw(load_results())
-            run(False)
-
-    def click(e):
-        item, part = tree.identify_row(e.y), tree.identify_element(e.x, e.y)
-        if not item or "indicator" in part:          # the arrow already folds by itself
-            return
-        if tree.identify_column(e.x) == f"#{len(cols)}":
-            webbrowser.open(f"{SITE}/reports/{item}")
-        elif "#" not in item and "image" in part:
-            toggle(item)
+    def mark(x):
+        """Make a log its raid's perfect one, or stop it being that."""
+        cfg, raid, code = load_config(), x["raid"], x["log"]["code"]
+        if x["perfect"]:
+            del cfg["perfect"][raid]
         else:
-            tree.item(item, open=not tree.item(item, "open"))
-    tree.bind("<ButtonRelease-1>", click)
-    tree.bind("<Double-1>", lambda e: "break")       # it would fold what the click just opened
-    tree.bind("<space>", lambda e: tree.focus() and toggle(tree.focus().split("#")[0]))
+            cfg["perfect"][raid] = code
+        write_json(CONFIG, cfg)
+        draw(load_results())
+        if timing(cfg, raid)["calc"] == "perfect":
+            run(False)
+        elif not x["perfect"]:
+            status.set(f"Marked as your perfect log for {raid}. To time bosses from it, choose Perfect log in Settings.")
+
+    def log_menu(row, left, top):
+        x = row["x"]
+        items = [("Unmark as perfect log" if x["perfect"] else f"Mark as perfect log for {x['raid']}", lambda: mark(x)),
+                 ("Open on Warcraft Logs", lambda: webbrowser.open(f"{SITE}/reports/{row['page']}"))]
+        if x["pick"]:
+            items.insert(1, ("Untick" if x["on"] else "Tick", lambda: toggle(row)))
+        m = menu(root, *items)
+        m.tk_popup(left, top)
 
     def poll():
         nonlocal busy, again
@@ -1256,20 +1641,24 @@ def main():
                 run(False)
         root.after(120, poll)
 
-    def settings():
+    def settings(raid=None):
+        """raid: whose boss timings to open on."""
         cfg = load_config()
         win = tk.Toplevel(root, bg=BG)
         win.title("Settings")
         win.transient(root)
         win.resizable(False, False)
-        page = ttk.Frame(win, padding=px(18))
+        page = ttk.Frame(win, padding=px(14))
         page.pack()
-        both = ttk.Frame(page)                    # side by side, or it's too tall for a small screen
-        both.pack()
-        f, times = ttk.Frame(both), ttk.Frame(both, padding=(px(28), 0, 0, 0))
-        f.pack(side="left", anchor="n")
-        times.pack(side="left", anchor="n")
+        parts = ttk.Notebook(page, style="Big.TNotebook")
+        parts.pack()
+        f, times = (ttk.Frame(parts, padding=(px(16), px(12))) for _ in range(2))
+        parts.add(f, text="Setup")
+        parts.add(times, text="Boss timings")
+        ready = cfg["client_id"] and cfg["client_secret"] and cfg["guild_url"]
+        parts.select(times if ready or raid else f)
         entries = {}
+        found = find_addons_dir({"addons_dir": ""}) or ""
 
         def link(text, url):
             b = ttk.Button(f, text=text, command=lambda: webbrowser.open(url))
@@ -1280,52 +1669,147 @@ def main():
         for key, label in (("client_id", "Client ID"), ("client_secret", "Client secret"),
                            ("guild_url", "Guild page address"),
                            ("character", "Your character (for your parses, and to tell which logs you were in)"),
-                           ("end_early", "End this many seconds before the kill (0 to 20)"),
-                           ("addons_dir", "WoW Forever AddOns folder (leave blank to find it automatically)")):
+                           ("addons_dir", "WoW Forever AddOns folder (found automatically, or press Browse)")):
             ttk.Label(f, text=label, style="Dim.TLabel").pack(anchor="w", pady=(px(8), px(2)))
-            e = ttk.Entry(f, width=62, show="*" if key == "client_secret" else "")
-            e.insert(0, str(cfg[key]))
-            e.pack(anchor="w")
+            line = ttk.Frame(f)
+            line.pack(anchor="w", fill="x")
+            if key == "addons_dir":
+                ttk.Button(line, text="Browse", command=lambda: browse()).pack(side="right", padx=(px(8), 0))
+            e = ttk.Entry(line, width=62 if key != "addons_dir" else 20, show="*" if key == "client_secret" else "")
+            e.insert(0, str(cfg[key]) or (found if key == "addons_dir" else ""))
+            e.pack(side="left", fill="x", expand=True)
             entries[key] = e
-        ttk.Label(times, text="Work out the timings from", style="Dim.TLabel").pack(anchor="w", pady=(0, px(6)))
-        calc, only = tk.StringVar(win, cfg["calc"]), tk.BooleanVar(win, cfg["healthy"])
-        for value, text in (("latest", "Latest: each boss's newest ticked kill"),
-                            ("average", f"Average last {AVERAGED}: up to {AVERAGED} newest ticked kills of each boss")):
-            ttk.Radiobutton(times, text=text, value=value, variable=calc).pack(anchor="w")
-        ttk.Checkbutton(times, text="Only healthy kills", variable=only).pack(anchor="w", pady=(px(6), 0))
-        ttk.Label(times, style="Dim.TLabel", wraplength=px(360),
-                  text=f"Up to 1 death per 10 players, and a speed of {HEALTHY_SPEED} or better on Warcraft Logs. "
-                       "A boss with no healthy kill uses its newest one.").pack(anchor="w")
-        old = tk.BooleanVar(win, cfg["outdated"])
-        ttk.Checkbutton(times, text="Include outdated logs", variable=old).pack(anchor="w", pady=(px(12), 0))
+        ttk.Label(times, text="Which kills your Death Wish timings come from", style="Dim.TLabel").pack(anchor="w", pady=(0, px(6)))
+        book = ttk.Notebook(times)
+        book.pack(fill="x")
+        forms, a_while_ago = {}, time.strftime("%Y-%m-%d", time.localtime(time.time() - 14 * 86400))
+
+        def form(raid):
+            """One tab of options. raid: None for the ones every raid follows unless it has its own."""
+            tab = ttk.Frame(book, padding=(px(14), px(8)))
+            book.add(tab, text=(raid or "All raids").replace("The ", "").replace("Onyxia's Lair", "Onyxia"))
+            opts, own = timing(cfg, raid), tk.BooleanVar(win, raid is None or bool(cfg["raid_timing"].get(raid)))
+            v = {"own": own, "calc": tk.StringVar(win, opts["calc"]), "count": tk.StringVar(win, opts["count"]),
+                 "pick_count": tk.StringVar(win, opts["pick_count"]),
+                 "since": tk.StringVar(win, opts["since"] or a_while_ago),
+                 "healthy": tk.BooleanVar(win, opts["healthy"]), "mine": tk.BooleanVar(win, opts["mine"])}
+            controls = []
+
+            def able():
+                for w in controls:
+                    w.state(["!disabled" if own.get() else "disabled"])
+            if raid:
+                ttk.Checkbutton(tab, text=f"Give {raid} its own options", variable=own, command=able).pack(anchor="w", pady=(0, px(10)))
+            for value, before, box, after in (
+                    ("latest", "Latest kill", None, ""), ("last", "Average of the last", "count", "raids"),
+                    ("since", "Average of every raid since", "since", ""), ("perfect", "Perfect log", None, ""),
+                    ("pick", "Pick from the last", "pick_count", "raids")):
+                line = ttk.Frame(tab)
+                line.pack(anchor="w", fill="x")
+                b = ttk.Radiobutton(line, text=before, value=value, variable=v["calc"])
+                b.pack(side="left")
+                controls.append(b)
+                if box in ("count", "pick_count"):
+                    e = ttk.Entry(line, textvariable=v[box], width=4)
+                    e.bind("<FocusIn>", lambda _, value=value: own.get() and v["calc"].set(value))
+                elif box:
+                    e = ttk.Menubutton(line, text=date_text(v[box].get()), width=11)
+
+                    def chosen(date, e=e):
+                        v["since"].set(date)
+                        v["calc"].set("since")
+                        e.configure(text=date_text(date))
+
+                    def drop(_, e=e):
+                        if own.get():
+                            pick_date(e, v["since"].get(), chosen, px, face)
+                        return "break"
+                    for key in ("<Button-1>", "<space>", "<Return>", "<Down>"):
+                        e.bind(key, drop)
+                if box:
+                    e.pack(side="left", padx=px(6), pady=px(2))
+                    controls.append(e)
+                    ttk.Label(line, text=after).pack(side="left")
+                tip = {"pick": "Shows tick boxes in the list, so you choose which of them to average."}.get(value)
+                if value == "perfect":
+                    marked = [r.replace("The ", "") for r in ([raid] if raid else RAIDS) if cfg["perfect"].get(r)]
+                    tip = f"Marked for {', '.join(marked)}." if marked else "None marked yet."
+                    tip += " Right-click a log in the list to mark it."
+                if tip:
+                    ttk.Label(tab, style="Dim.TLabel", wraplength=px(530), text=tip).pack(anchor="w", padx=(px(22), 0))
+            for key, text, tip in (
+                    ("healthy", "Only healthy kills",
+                     f"Up to 1 death per 10 players, and a Warcraft Logs speed of {HEALTHY_SPEED} or better."),
+                    ("mine", "Only logs with me in", "Turn it off to use and list the whole guild's logs.")):
+                b = ttk.Checkbutton(tab, text=text, variable=v[key])
+                b.pack(anchor="w", pady=(px(10), 0))
+                controls.append(b)
+                ttk.Label(tab, style="Dim.TLabel", wraplength=px(530), text=tip).pack(anchor="w", padx=(px(22), 0))
+            able()
+            forms[raid] = v
+        for name in (None, *RAIDS):
+            form(name)
+        book.select([None, *RAIDS].index(raid))
         try:
             dates = nerf_dates(load_nerfs())
         except UserError as err:
             dates = str(err)
-        ttk.Label(times, style="Dim.TLabel", wraplength=px(360),
-                  text="Kills from before a boss was last nerfed. Without this, they're only used for a boss with nothing "
-                       f"newer. Latest nerfs: {dates or 'none listed'}. To add one, edit nerfs.json in the planner's "
-                       "folder.").pack(anchor="w")
+        ttk.Label(times, style="Dim.TLabel", wraplength=px(560),
+                  text=f"Logs from before a nerf are left out. Latest nerfs: "
+                       f"{dates or 'none listed'}. To add one, edit nerfs.json in the planner's folder.").pack(
+            anchor="w", pady=(px(10), 0))
         note = ttk.Label(page, foreground="#f0917f", wraplength=px(440))
         note.pack(anchor="w", pady=(px(8), 0))
+
+        wrong = ("That isn't WoW Forever's AddOns folder. Choose the one called AddOns, inside _forever_ and then "
+                 "Interface, or leave it blank to find it automatically.")
+
+        def browse():
+            from tkinter import filedialog
+            box = entries["addons_dir"]
+            start = addons_folder(box.get()) or found
+            path = filedialog.askdirectory(parent=win, title="Choose WoW Forever's AddOns folder", mustexist=True,
+                                           **({"initialdir": start} if start else {}))
+            if not path:
+                return
+            folder = addons_folder(path)
+            note.configure(text="" if folder else wrong)
+            if folder:
+                box.delete(0, "end")
+                box.insert(0, folder)
 
         def save(_=None):
             new = {k: e.get().strip() for k, e in entries.items()}
             try:
-                try:
-                    early = float(new["end_early"] or 0)
-                except ValueError:
-                    raise UserError("The number of seconds must be a number.")
-                if not 0 <= early <= 20:
-                    raise UserError("The number of seconds must be from 0 to 20.")
-                if new["addons_dir"] and not os.path.isdir(new["addons_dir"]):
-                    raise UserError("That AddOns folder doesn't exist. Leave it blank to find it automatically.")
+                where = f
+                if new["addons_dir"] == found:
+                    new["addons_dir"] = ""         # keep finding it automatically
+                if new["addons_dir"]:
+                    new["addons_dir"] = addons_folder(new["addons_dir"])
+                    if not new["addons_dir"]:
+                        raise UserError(wrong)
                 if new["guild_url"]:
                     parse_guild(new["guild_url"])
+                where = times
+                chosen = {}
+                for raid, v in forms.items():
+                    if not v["own"].get():
+                        continue
+                    opts = {key: v[key].get() for key in ("calc", "healthy", "mine")}
+                    old = timing(cfg, raid)          # a box that isn't in use keeps what it had
+                    opts.update({key: old[key] for key in ("count", "pick_count", "since")})
+                    box = {"last": "count", "pick": "pick_count"}.get(opts["calc"])
+                    if box:
+                        if not re.fullmatch(r"[1-9]\d?", v[box].get().strip()):
+                            raise UserError(f"{raid or 'All raids'}: the number of raids must be from 1 to 99.")
+                        opts[box] = int(v[box].get())
+                    if opts["calc"] == "since":
+                        opts["since"] = v["since"].get()
+                    chosen[raid] = opts
             except UserError as err:
+                parts.select(where)              # so what's wrong is on screen
                 return note.configure(text=str(err))
-            new["end_early"] = int(early) if early == int(early) else early
-            write_json(CONFIG, {**load_config(), **new, "calc": calc.get(), "healthy": only.get(), "outdated": old.get()})
+            write_json(CONFIG, {**load_config(), **new, "timing": chosen.pop(None), "raid_timing": chosen})
             win.destroy()
             update()
         row = ttk.Frame(page)
@@ -1335,7 +1819,8 @@ def main():
         win.bind("<Return>", save)
         win.bind("<Escape>", lambda e: win.destroy())
         win.grab_set()
-        entries["client_id"].focus()
+        if not ready and not raid:
+            entries["client_id"].focus()
 
     def pick_sim():
         from tkinter import filedialog

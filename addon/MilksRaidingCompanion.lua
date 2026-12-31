@@ -1,10 +1,10 @@
--- Raiding Companion: the windows. Loot upgrades per boss and per slot, the BiS picker, gear sets and the import box.
+-- Milk's Raiding Companion: the windows. Loot upgrades per boss and per slot, the BiS picker, gear sets and the import box.
 -- It never reads boss health or combat data.
 -- With Death Wish turned on in Settings (db.deathWish) it also shows the timings that the desktop planner writes to
 -- Data.lua. That file is empty for everyone who doesn't use the planner.
 local ADDON, ns = ...
 if not (ns.bossIn and ns.items and ns.data) then       -- updated while the game was open: it hasn't found the new files yet
-    print("Raiding Companion: restart WoW to finish the update.")
+    print("Milk's Raiding Companion: restart WoW to finish the update.")
     return
 end
 
@@ -161,8 +161,8 @@ local function window(name, title, width, height)
     f:SetFrameStrata("HIGH")
     f:SetToplevel(true)
     movable(f, name, "CENTER", 0, 0)
-    _G["RaidingCompanion" .. name] = f
-    table.insert(UISpecialFrames, "RaidingCompanion" .. name)
+    _G["MilksRaidingCompanion" .. name] = f
+    table.insert(UISpecialFrames, "MilksRaidingCompanion" .. name)
     local t = label(f, "GameFontNormal", GOLD)
     t:SetPoint("TOPLEFT", PAD, -PAD)
     t:SetText(title)
@@ -517,7 +517,7 @@ end
 
 local function canSwap()
     if InCombatLockdown() then
-        print("Raiding Companion: you can't change gear in combat.")
+        print("Milk's Raiding Companion: you can't change gear in combat.")
         return false
     end
     return true
@@ -559,7 +559,7 @@ local function equipSet(set, gameId)
                 C_Item.EquipItemByName(id, slot)
             end
         else
-            print("Raiding Companion: " .. ns.itemName(id, sim) .. " isn't in your bags.")
+            print("Milk's Raiding Companion: " .. ns.itemName(id, sim) .. " isn't in your bags.")
         end
     end
     if gameId and #missing > 0 then
@@ -915,7 +915,7 @@ function show(p, b)
         for _, w in ipairs({ prev, nxt, bossMenu, lootButton, pressKey, press, extraKey, extra }) do
             w:Hide()
         end
-        barBoss:SetText(boss and boss.name or "Raiding Companion")
+        barBoss:SetText(boss and boss.name or "Milk's Raiding Companion")
         local n = boss and upgrades(boss) or 0
         barPress:SetTextColor(unpack(db.deathWish and RED or GREEN))
         barPress:SetText(boss and (db.deathWish and pressShort(boss) or n > 0 and n .. (n == 1 and " upgrade" or " upgrades")) or "")
@@ -925,7 +925,7 @@ function show(p, b)
         return
     end
     if not boss then
-        placeMenu.text:SetText("Raiding Companion")
+        placeMenu.text:SetText("Milk's Raiding Companion")
         ready:SetText("Start here: add your sim CSV")
         status:SetText("1. Press the green Settings button. About has the steps to get one, and Import is where you paste it.\n"
             .. "2. Press My BiS and pick your best item for each slot.")
@@ -2027,31 +2027,10 @@ for _, s in ipairs(ns.slots) do
     s.inventory = INVENTORY[s.key]
 end
 
--- What this character had saved, brought up to date. Before 3.1 warriors had an add-on of their own, Raiding Companion
--- Warrior, once called Death Wish Planner, which kept one set of picks for the whole account. If its folder is still
--- there it loads first, and what it saved goes to the warriors, over whatever was picked here, and turns Death Wish on.
+-- What this character had saved, brought up to date.
 function ns.startingDB(own)
-    local old = RaidingCompanionWarriorDB or DeathWishPlannerDB
-    if isWarrior and old and not own.fromWarrior then
-        local merged = {}
-        for k, v in pairs(own) do
-            merged[k] = v
-        end
-        for k, v in pairs(old) do
-            merged[k] = v
-        end
-        if merged.sets and own.sets then
-            merged.sets = {}
-            for _, from in ipairs({ own.sets, old.sets }) do
-                for kind, set in pairs(from) do
-                    merged.sets[kind] = set
-                end
-            end
-        end
-        merged.fromWarrior, merged.deathWish = true, true
-        own = merged
-    elseif isWarrior and own.deathWish == nil and #ns.data.raids > 0 then
-        own.deathWish = true                        -- the planner is in use, but the old folder is gone
+    if isWarrior and own.deathWish == nil and #ns.data.raids > 0 then
+        own.deathWish = true                        -- the planner is in use
     end
     own.last, own.several, own.bis = own.last or {}, own.several or {}, own.bis or {}
     own.learned, own.killed, own.back = own.learned or {}, own.killed or {}, own.back or {}
@@ -2094,8 +2073,13 @@ events:SetScript("OnEvent", function(_, event, first, second, _, _, success)
         end
         local _, class = UnitClass("player")
         isWarrior = class == "WARRIOR"
-        RaidingCompanionDB = ns.startingDB(RaidingCompanionDB or {})
-        db = RaidingCompanionDB
+        -- Up to 3.5 the folder was called RaidingCompanion. If it's still there, it has loaded what it saved.
+        if RaidingCompanionDB then
+            print("Milk's Raiding Companion: your saved picks and settings are copied. Log out, then delete the old "
+                .. "RaidingCompanion folder in AddOns.")
+        end
+        MilksRaidingCompanionDB = ns.startingDB(MilksRaidingCompanionDB or RaidingCompanionDB or {})
+        db = MilksRaidingCompanionDB
         if not db.own then                                          -- before 3.4 only Default could use the game's sets
             db.own, db.picked = { Default = db.ownDefault }, { Default = db.gameSet }
             for _, kind in ipairs(KINDS) do
@@ -2153,9 +2137,9 @@ events:SetScript("OnEvent", function(_, event, first, second, _, _, success)
 end)
 
 for i, command in ipairs({ "/rcomp", "/rcw", "/dw", "/deathwish" }) do
-    _G["SLASH_RAIDINGCOMPANION" .. i] = command
+    _G["SLASH_MILKSRAIDINGCOMPANION" .. i] = command
 end
-SlashCmdList.RAIDINGCOMPANION = function(msg)
+SlashCmdList.MILKSRAIDINGCOMPANION = function(msg)
     if (msg or ""):lower():match("^%s*reset") then      -- bring a lost window back
         db.at, db.scale = {}, nil
         for _, f in ipairs(windows) do

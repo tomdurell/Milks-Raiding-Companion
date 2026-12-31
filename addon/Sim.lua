@@ -1,4 +1,4 @@
--- Raiding Companion: reads a WoWSims upgrades export and ranks the loot. Nothing here touches the screen.
+-- Milk's Raiding Companion: reads a WoWSims upgrades export and ranks the loot. Nothing here touches the screen.
 local _, ns = ...
 
 -- group: rings and trinkets are compared as a pair. codes: which items fit (see Items.lua).
